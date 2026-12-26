@@ -1,3 +1,4 @@
+pub mod config;
 pub mod drive;
 pub mod io;
 pub mod print;

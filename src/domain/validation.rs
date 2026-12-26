@@ -159,7 +159,7 @@ pub fn validate_unc_path(input: &str) -> Result<String, ValidationError> {
             "制御文字が含まれています".to_string(),
         ));
     }
-    const FORBIDDEN: [char; 7] = ['"', '<', '>', '|', '*', '?', ':'];
+    const FORBIDDEN: [char; 8] = ['"', '<', '>', '|', '*', '?', ':', '/'];
     if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
         return Err(ValidationError::InvalidUncPath(
             "パスに使用できない記号が含まれています".to_string(),
@@ -169,17 +169,18 @@ pub fn validate_unc_path(input: &str) -> Result<String, ValidationError> {
     let normalized = trimmed.trim_end_matches('\\');
     let rest = &normalized[2..];
     let mut seg_count = 0usize;
-    let mut has_empty = false;
+    let mut has_invalid_seg = false;
     for seg in rest.split('\\') {
         seg_count += 1;
-        if seg.trim().is_empty() {
-            has_empty = true;
+        let t = seg.trim();
+        if t.is_empty() || t == "." || t == ".." {
+            has_invalid_seg = true;
             break;
         }
     }
-    if seg_count < 2 || has_empty {
+    if seg_count < 2 || has_invalid_seg {
         return Err(ValidationError::InvalidUncPath(
-            "サーバー名と共有フォルダ名の両方が必要です".to_string(),
+            "サーバー名と共有フォルダ名の両方が必要です（. や .. は使用できません）".to_string(),
         ));
     }
     Ok(normalized.to_string())
@@ -436,6 +437,9 @@ mod tests {
         assert!(validate_unc_path("D:\\Backup").is_err());
         assert!(validate_unc_path("\\\\NAS01\\Share & calc").is_ok()); // 引数配列渡しのためスペース等は許容、禁止文字のみ拒否
         assert!(validate_unc_path("\\\\NAS01\\Share|calc").is_err());
+        assert!(validate_unc_path("\\\\NAS01/Share").is_err());
+        assert!(validate_unc_path("\\\\NAS01\\Share\\..").is_err());
+        assert!(validate_unc_path("\\\\NAS01\\.").is_err());
         assert!(validate_unc_path("-backupTarget:C:").is_err());
     }
 

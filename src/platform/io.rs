@@ -9,13 +9,23 @@ use crate::platform::win32::{
 };
 use std::path::PathBuf;
 
-/// テキストを UTF-16LE でクリップボードにコピーする。
+/// テキストを UTF-16LE でクリップボードにコピーする（一時競合時は最大 3 回リトライ）。
 pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
     let wide = to_wide_null(text);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(hwnd) == 0 {
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(hwnd) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !opened {
             return Err("クリップボードを開けませんでした。".to_string());
         }
         EmptyClipboard();
@@ -50,7 +60,7 @@ pub fn save_text_with_dialog(
     default_filename: &str,
     content: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let mut file_buf = [0u16; 1024];
+    let mut file_buf = vec![0u16; 4096];
     for (i, ch) in default_filename.encode_utf16().enumerate() {
         if i + 1 < file_buf.len() {
             file_buf[i] = ch;

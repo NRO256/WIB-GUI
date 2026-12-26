@@ -2,9 +2,9 @@ use crate::platform::win32::{
     AbortDoc, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
     DOCINFOW, DT_CALCRECT, DT_EDITCONTROL, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_WORDBREAK,
     DeleteDC, DeleteObject, DrawTextW, EndDoc, EndPage, FF_DONTCARE, FW_NORMAL, GetDeviceCaps,
-    GlobalFree, HDC, HORZRES, HWND, LOGPIXELSY, MulDiv, OUT_DEFAULT_PRECIS, PD_NOPAGENUMS,
-    PD_NOSELECTION, PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGW, PrintDlgW, RECT,
-    SelectObject, StartDocW, StartPage, VERTRES, to_wide_null,
+    GlobalFree, HDC, HORZRES, HWND, LOGPIXELSX, LOGPIXELSY, MulDiv, OUT_DEFAULT_PRECIS,
+    PD_NOPAGENUMS, PD_NOSELECTION, PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGW,
+    PrintDlgW, RECT, SelectObject, StartDocW, StartPage, VERTRES, to_wide_null,
 };
 
 unsafe fn free_print_dlg_handles(pd: &mut PRINTDLGW) {
@@ -63,11 +63,12 @@ pub fn print_text_document(hwnd: HWND, doc_title: &str, content: &str) -> Result
             return Err("プリンタデバイスコンテキストの取得に失敗しました。".to_string());
         }
 
+        let dpi_x = GetDeviceCaps(hdc, LOGPIXELSX).max(96);
         let dpi_y = GetDeviceCaps(hdc, LOGPIXELSY).max(96);
         let page_w = GetDeviceCaps(hdc, HORZRES);
         let page_h = GetDeviceCaps(hdc, VERTRES);
-        let margin_x = MulDiv(18, dpi_y, 25); // 約18mm相当
-        let margin_y = MulDiv(18, dpi_y, 25);
+        let margin_x = MulDiv(180, dpi_x, 254); // 18.0mm
+        let margin_y = MulDiv(180, dpi_y, 254); // 18.0mm
 
         let font_height = -MulDiv(10, dpi_y, 72);
         let face = to_wide_null("BIZ UDゴシック");
@@ -166,7 +167,10 @@ pub fn print_text_document(hwnd: HWND, doc_title: &str, content: &str) -> Result
                             footer_top,
                             footer_bottom,
                         );
-                        EndPage(hdc);
+                        if EndPage(hdc) <= 0 {
+                            print_err = Some("ページの終了（EndPage）に失敗しました。".to_string());
+                            break;
+                        }
                         if StartPage(hdc) <= 0 {
                             print_err = Some("改ページ（StartPage）に失敗しました。".to_string());
                             break;
@@ -200,8 +204,12 @@ pub fn print_text_document(hwnd: HWND, doc_title: &str, content: &str) -> Result
                         footer_top,
                         footer_bottom,
                     );
-                    EndPage(hdc);
-                    EndDoc(hdc);
+                    if EndPage(hdc) <= 0 {
+                        print_err = Some("最終ページの終了（EndPage）に失敗しました。".to_string());
+                    } else if EndDoc(hdc) <= 0 {
+                        print_err =
+                            Some("印刷ドキュメントの終了（EndDoc）に失敗しました。".to_string());
+                    }
                 }
             }
         }

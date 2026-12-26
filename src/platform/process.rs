@@ -10,12 +10,14 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 pub const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_QUEUE_LEN: usize = 5000;
+const MAX_GET_VERSIONS_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerKind {
@@ -32,6 +34,9 @@ pub enum WorkerEvent {
     Progress {
         percent: u8,
     },
+    StopRequestFailed {
+        message: String,
+    },
     Finished {
         kind: WorkerKind,
         exit_code: Option<i32>,
@@ -41,6 +46,42 @@ pub enum WorkerEvent {
         kind: WorkerKind,
         message: String,
     },
+}
+
+/// ワーカースレッドからのイベントをコアレッシング付きで UI へ届ける共有キュー。
+#[derive(Default)]
+pub struct WorkerEventQueue {
+    events: Mutex<VecDeque<WorkerEvent>>,
+    notify_pending: AtomicBool,
+}
+
+impl WorkerEventQueue {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn push(&self, hwnd_raw: usize, ev: WorkerEvent) {
+        if let Ok(mut q) = self.events.lock() {
+            if q.len() >= MAX_QUEUE_LEN {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+        // 未処理の通知が既にある場合は PostMessageW を重複発行しない（メッセージキュー枯渇防止）
+        if !self.notify_pending.swap(true, Ordering::AcqRel) {
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, 0);
+            }
+        }
+    }
+
+    pub fn drain(&self) -> Vec<WorkerEvent> {
+        self.notify_pending.store(false, Ordering::Release);
+        let Ok(mut q) = self.events.lock() else {
+            return Vec::new();
+        };
+        q.drain(..).collect()
+    }
 }
 
 pub fn resolve_wbadmin_path() -> Result<PathBuf, String> {
@@ -56,6 +97,8 @@ pub fn resolve_wbadmin_path() -> Result<PathBuf, String> {
 
 pub struct WorkerHandle {
     kind: WorkerKind,
+    hwnd_raw: usize,
+    queue: Arc<WorkerEventQueue>,
     child: Arc<Mutex<Option<Child>>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -68,16 +111,38 @@ impl WorkerHandle {
     pub fn request_stop(&self) {
         if self.kind == WorkerKind::Backup {
             // wbadmin.exe の強制終了ではなく正規の停止コマンドで wbengine.exe を停止する
-            std::thread::spawn(|| {
-                if let Ok(wbadmin) = resolve_wbadmin_path() {
-                    let args = build_stop_job_args();
-                    let _ = Command::new(wbadmin)
-                        .args(&args)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+            let queue = Arc::clone(&self.queue);
+            let hwnd_raw = self.hwnd_raw;
+            std::thread::spawn(move || {
+                let wbadmin = match resolve_wbadmin_path() {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        queue.push(hwnd_raw, WorkerEvent::StopRequestFailed { message: msg });
+                        return;
+                    }
+                };
+                let args = build_stop_job_args();
+                match Command::new(wbadmin)
+                    .args(&args)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                {
+                    Ok(out) => {
+                        if !out.status.success() {
+                            let code = out.status.code().unwrap_or(-1);
+                            let msg = format!(
+                                "中断コマンド (wbadmin stop job -quiet) が失敗しました（終了コード: {code}）。再度「バックアップ中断」をお試しください。"
+                            );
+                            queue.push(hwnd_raw, WorkerEvent::StopRequestFailed { message: msg });
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("中断コマンドの起動に失敗しました: {e}");
+                        queue.push(hwnd_raw, WorkerEvent::StopRequestFailed { message: msg });
+                    }
                 }
             });
         } else if let Ok(mut guard) = self.child.lock()
@@ -101,22 +166,10 @@ impl Drop for WorkerHandle {
     }
 }
 
-fn push_event(queue: &Arc<Mutex<VecDeque<WorkerEvent>>>, hwnd_raw: usize, ev: WorkerEvent) {
-    if let Ok(mut q) = queue.lock() {
-        if q.len() >= MAX_QUEUE_LEN {
-            q.pop_front();
-        }
-        q.push_back(ev);
-    }
-    unsafe {
-        PostMessageW(hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, 0);
-    }
-}
-
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     mut reader: R,
     kind: WorkerKind,
-    queue: Arc<Mutex<VecDeque<WorkerEvent>>>,
+    queue: Arc<WorkerEventQueue>,
     hwnd_raw: usize,
     output_acc: Arc<Mutex<String>>,
 ) -> JoinHandle<()> {
@@ -143,12 +196,13 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
 fn emit_line(
     line: &str,
     kind: WorkerKind,
-    queue: &Arc<Mutex<VecDeque<WorkerEvent>>>,
+    queue: &Arc<WorkerEventQueue>,
     hwnd_raw: usize,
     output_acc: &Arc<Mutex<String>>,
 ) {
     if kind == WorkerKind::GetVersions
         && let Ok(mut acc) = output_acc.lock()
+        && acc.len() < MAX_GET_VERSIONS_OUTPUT_BYTES
     {
         acc.push_str(line);
         acc.push('\n');
@@ -156,10 +210,9 @@ fn emit_line(
     if kind == WorkerKind::Backup
         && let Some(pct) = parse_progress_percent(line)
     {
-        push_event(queue, hwnd_raw, WorkerEvent::Progress { percent: pct });
+        queue.push(hwnd_raw, WorkerEvent::Progress { percent: pct });
     }
-    push_event(
-        queue,
+    queue.push(
         hwnd_raw,
         WorkerEvent::LogLine {
             kind,
@@ -173,11 +226,12 @@ pub fn spawn_wbadmin(
     hwnd: HWND,
     kind: WorkerKind,
     args: Vec<String>,
-    queue: Arc<Mutex<VecDeque<WorkerEvent>>>,
+    queue: Arc<WorkerEventQueue>,
 ) -> WorkerHandle {
     let hwnd_raw = hwnd as usize;
     let child_arc: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let child_ref = Arc::clone(&child_arc);
+    let queue_for_handle = Arc::clone(&queue);
 
     let jh = std::thread::spawn(move || {
         if kind == WorkerKind::Backup {
@@ -194,7 +248,7 @@ pub fn spawn_wbadmin(
                         SetThreadExecutionState(ES_CONTINUOUS);
                     }
                 }
-                push_event(&queue, hwnd_raw, WorkerEvent::Error { kind, message: msg });
+                queue.push(hwnd_raw, WorkerEvent::Error { kind, message: msg });
                 return;
             }
         };
@@ -214,8 +268,7 @@ pub fn spawn_wbadmin(
                         SetThreadExecutionState(ES_CONTINUOUS);
                     }
                 }
-                push_event(
-                    &queue,
+                queue.push(
                     hwnd_raw,
                     WorkerEvent::Error {
                         kind,
@@ -282,8 +335,7 @@ pub fn spawn_wbadmin(
             .map(|mut s| std::mem::take(&mut *s))
             .unwrap_or_default();
 
-        push_event(
-            &queue,
+        queue.push(
             hwnd_raw,
             WorkerEvent::Finished {
                 kind,
@@ -295,6 +347,8 @@ pub fn spawn_wbadmin(
 
     WorkerHandle {
         kind,
+        hwnd_raw,
+        queue: queue_for_handle,
         child: child_arc,
         join_handle: Some(jh),
     }

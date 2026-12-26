@@ -1,10 +1,9 @@
 use crate::domain::validation::DriveInfo;
 use crate::domain::wbadmin::BackupVersion;
-use crate::platform::process::{WorkerEvent, WorkerHandle};
+use crate::platform::process::{WorkerEventQueue, WorkerHandle};
 use crate::platform::win32::HWND;
 use crate::ui::theme::{IconGuard, StatusTone, Theme, ValidationLevel};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct AppState {
@@ -109,6 +108,7 @@ pub struct AppState {
     pub target_drives: Vec<DriveInfo>,
     pub versions: Vec<BackupVersion>,
     pub last_status_percent: Option<u8>,
+    pub last_announced_milestone: Option<u8>,
     pub is_stopping: bool,
     pub validation_level: ValidationLevel,
     pub status_tone: StatusTone,
@@ -116,7 +116,7 @@ pub struct AppState {
     pub is_marquee: bool,
 
     pub worker: Option<WorkerHandle>,
-    pub event_queue: Arc<Mutex<VecDeque<WorkerEvent>>>,
+    pub event_queue: Arc<WorkerEventQueue>,
 }
 
 impl AppState {
@@ -149,6 +149,33 @@ impl AppState {
         self.t1_controls.contains(&ctrl)
             || self.t2_controls.contains(&ctrl)
             || self.t3_controls.contains(&ctrl)
+    }
+
+    pub fn all_buttons_and_checks(&self) -> [HWND; 22] {
+        [
+            self.t1_btn_rescan,
+            self.t1_radio_local,
+            self.t1_radio_unc,
+            self.t1_btn_browse,
+            self.t1_chk_show_pass,
+            self.t1_btn_start,
+            self.t1_btn_stop,
+            self.t1_btn_copy_cmd,
+            self.t1_btn_clear_log,
+            self.t1_btn_save_log,
+            self.t2_radio_local,
+            self.t2_radio_unc,
+            self.t2_btn_browse,
+            self.t2_chk_show_pass,
+            self.t2_btn_fetch,
+            self.t2_btn_sync_dst,
+            self.t2_btn_copy_ver,
+            self.t2_btn_apply_guide,
+            self.t3_btn_sync_dst,
+            self.t3_btn_save,
+            self.t3_btn_print,
+            self.t3_btn_copy,
+        ]
     }
 }
 
